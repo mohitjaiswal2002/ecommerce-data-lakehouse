@@ -13,6 +13,7 @@ from utils.config import (
     GOLD_PRODUCT_ENRICHED,
 )
 from utils.logger import get_logger
+from utils.spark_session import get_spark, read_silver
 
 
 logger = get_logger(__name__)
@@ -21,10 +22,10 @@ logger = get_logger(__name__)
 def transform_products():
     logger.info("=== Gold Products Pipeline — START ===")
 
-    spark = SparkSession.builder.appName("ProductsSilverToGold").getOrCreate()
+    spark = get_spark("ProductsSilverToGold")
 
-    logger.info(f"Reading Silver Parquet data from: {SILVER_PRODUCTS_PATH}")
-    df = spark.read.parquet(SILVER_PRODUCTS_PATH)
+    logger.info(f"Reading Silver Delta data from: {SILVER_PRODUCTS_PATH}")
+    df = read_silver(spark, SILVER_PRODUCTS_PATH)
 
     logger.info(f"Silver row count: {df.count()}")
 

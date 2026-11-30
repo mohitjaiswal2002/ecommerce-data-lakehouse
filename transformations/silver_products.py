@@ -1,41 +1,72 @@
 import os
 import sys
 
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, IntegerType, StringType
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from utils.config import BRONZE_PRODUCTS_PATH, LOW_STOCK_THRESHOLD, SILVER_PRODUCTS_PATH
+from utils.incremental import (
+    drop_stale_rows,
+    is_delta,
+    list_bronze_snapshots,
+    move_legacy_parquet,
+    read_bronze_files,
+    read_processed_files,
+    record_processed_files,
+    select_unprocessed,
+    upsert,
+)
 from utils.logger import get_logger
+from utils.spark_session import get_spark
 from utils.transforms import add_product_derived_columns, keep_latest_snapshot
 
 
 logger = get_logger(__name__)
 
+ENTITY = "products"
+
 
 def transform_products():
     logger.info("=== Silver Products Pipeline - START ===")
 
-    spark = SparkSession.builder.appName("ProductsBronzeToSilver").getOrCreate()
+    spark = get_spark("ProductsBronzeToSilver")
 
     # ---------------------------------------------------------------------------
-    # 1. Read Bronze JSON Data
+    # 1. Read only the Bronze snapshots not merged yet
     # ---------------------------------------------------------------------------
-    logger.info(f"Reading Bronze JSON data from: {BRONZE_PRODUCTS_PATH}")
-    raw_df = spark.read.options(multiline="true").json(
-        os.path.join(BRONZE_PRODUCTS_PATH, "*.json")
+    for path in [SILVER_PRODUCTS_PATH]:
+        move_legacy_parquet(spark, path, logger)
+
+    all_files = list_bronze_snapshots(BRONZE_PRODUCTS_PATH)
+    # If the Silver table is missing, rebuild it from every Bronze snapshot
+    # still on disk instead of trusting the processed-files log.
+    silver_exists = all(is_delta(spark, path) for path in [SILVER_PRODUCTS_PATH])
+    processed = read_processed_files(spark, ENTITY) if silver_exists else set()
+    new_files = select_unprocessed(all_files, processed)
+    logger.info(
+        f"Bronze snapshots: {len(all_files)} on disk, {len(processed)} already processed, "
+        f"{len(new_files)} new"
     )
+    if not new_files:
+        logger.info("No new Bronze snapshots - Silver is already up to date")
+        spark.stop()
+        return
+
+    logger.info(f"Reading new Bronze files from {BRONZE_PRODUCTS_PATH}: {new_files}")
+    raw_df = read_bronze_files(spark, BRONZE_PRODUCTS_PATH, new_files)
 
     # ---------------------------------------------------------------------------
     # 2. Flatten Product Records
     # ---------------------------------------------------------------------------
     df = raw_df.select(
-        F.col("_metadata.file_path").alias("source_file"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
         F.explode("products").alias("product"),
     ).select(
-        F.col("source_file"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
         F.col("product.id").alias("id"),
         F.col("product.title").alias("title"),
         F.col("product.description").alias("description"),
@@ -54,7 +85,7 @@ def transform_products():
     # ---------------------------------------------------------------------------
     before = df.count()
     # Bronze keeps every snapshot; keep only the most recent version of each product.
-    df = keep_latest_snapshot(df)
+    df = keep_latest_snapshot(df, order_col="_snapshot_ts", drop_order_col=False)
     after = df.count()
     logger.info(f"Deduplication: {before - after} older/duplicate product versions removed")
 
@@ -72,6 +103,8 @@ def transform_products():
         F.col("brand").cast(StringType()).alias("brand"),
         F.col("category").cast(StringType()).alias("category"),
         F.current_date().alias("ingestion_date"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
     )
 
     # ---------------------------------------------------------------------------
@@ -128,14 +161,12 @@ def transform_products():
     logger.info(f"Final Silver row count: {df.count()}")
 
     # ---------------------------------------------------------------------------
-    # 9. Write Silver Products
+    # 9. Merge into the Silver Products Delta table
     # ---------------------------------------------------------------------------
-    logger.info(f"Writing Silver Parquet data to: {SILVER_PRODUCTS_PATH}")
-    (
-        df.write.mode("overwrite")
-        .partitionBy("category")
-        .parquet(SILVER_PRODUCTS_PATH)
-    )
+    df = drop_stale_rows(spark, df, SILVER_PRODUCTS_PATH, "product_id")
+    logger.info(f"Merging {df.count()} product rows into Silver Delta table: {SILVER_PRODUCTS_PATH}")
+    upsert(spark, df, SILVER_PRODUCTS_PATH, "product_id", partition_by="category")
+    record_processed_files(spark, ENTITY, new_files)
 
     logger.info("=== Silver Products Pipeline - COMPLETE ===")
     spark.stop()

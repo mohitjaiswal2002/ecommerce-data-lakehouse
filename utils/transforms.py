@@ -13,20 +13,23 @@ def keep_latest_snapshot(
     df: DataFrame,
     key_col: str = "id",
     order_col: str = "source_file",
+    drop_order_col: bool = True,
 ) -> DataFrame:
     """
     Keep one row per *key_col*: the one with the greatest *order_col*.
 
     Bronze keeps every snapshot and snapshot file names end in YYYYMMDD_HHMMSS,
     so ordering by source file path descending puts the most recent version of
-    each record first. *order_col* is dropped from the result.
+    each record first. *order_col* is dropped from the result unless
+    *drop_order_col* is False (the incremental Silver jobs keep _snapshot_ts).
     """
     latest_first = Window.partitionBy(key_col).orderBy(F.col(order_col).desc())
-    return (
+    result = (
         df.withColumn("_row_num", F.row_number().over(latest_first))
         .filter(F.col("_row_num") == 1)
-        .drop("_row_num", order_col)
+        .drop("_row_num")
     )
+    return result.drop(order_col) if drop_order_col else result
 
 
 def add_product_derived_columns(df: DataFrame, low_stock_threshold: int) -> DataFrame:

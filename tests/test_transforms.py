@@ -62,3 +62,9 @@ def test_add_user_derived_columns_age_group_boundaries(spark):
         "Under 18", "18-29", "18-29", "30-44", "30-44", "45-59", "45-59", "60+",
     ]
     assert rows[0]["full_name"] == "Emily Johnson"
+
+
+def test_keep_latest_snapshot_can_keep_order_column(spark):
+    df = spark.createDataFrame([("a.json", 1)], ["source_file", "id"])
+
+    assert keep_latest_snapshot(df, drop_order_col=False).columns == ["source_file", "id"]

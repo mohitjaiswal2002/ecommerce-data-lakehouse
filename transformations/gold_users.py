@@ -30,6 +30,7 @@ from utils.config import (
     TOP_N_USERS,
 )
 from utils.logger import get_logger
+from utils.spark_session import get_spark, read_silver
 
 
 logger = get_logger(__name__)
@@ -38,18 +39,18 @@ logger = get_logger(__name__)
 def transform_users():
     logger.info("=== Gold Users Pipeline — START ===")
 
-    spark = SparkSession.builder.appName("UsersSilverToGold").getOrCreate()
+    spark = get_spark("UsersSilverToGold")
 
     # ---------------------------------------------------------------------------
     # 1. Read Silver Data
     # ---------------------------------------------------------------------------
     logger.info(f"Reading Silver users data from: {SILVER_USERS_PATH}")
-    users_df = spark.read.parquet(SILVER_USERS_PATH)
+    users_df = read_silver(spark, SILVER_USERS_PATH)
     logger.info(f"Silver users row count: {users_df.count()}")
 
     carts_summary_path = os.path.join(SILVER_CARTS_PATH, "cart_summary")
     logger.info(f"Reading Silver cart summary data from: {carts_summary_path}")
-    carts_df = spark.read.parquet(carts_summary_path)
+    carts_df = read_silver(spark, carts_summary_path)
     logger.info(f"Silver carts row count: {carts_df.count()}")
 
     # ---------------------------------------------------------------------------

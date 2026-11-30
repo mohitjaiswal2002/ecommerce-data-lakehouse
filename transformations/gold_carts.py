@@ -20,6 +20,7 @@ import pyspark.sql.functions as F
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from utils.logger import get_logger
+from utils.spark_session import get_spark as build_spark, read_silver
 from utils.config import (
     SILVER_PRODUCTS_PATH,
     SILVER_USERS_PATH,
@@ -40,14 +41,14 @@ logger = get_logger(__name__)
 # Spark session
 # ---------------------------------------------------------------------------
 def get_spark() -> SparkSession:
-    return (
-        SparkSession.builder
-        .appName("GoldCarts")
-        .master("local[*]")
-        .config("spark.sql.shuffle.partitions", "4")
-        .config("spark.sql.parquet.datetimeRebaseModeInWrite", "CORRECTED")
-        .config("spark.sql.parquet.datetimeRebaseModeInRead",  "CORRECTED")
-        .getOrCreate()
+    return build_spark(
+        "GoldCarts",
+        master="local[*]",
+        extra_conf={
+            "spark.sql.shuffle.partitions": "4",
+            "spark.sql.parquet.datetimeRebaseModeInWrite": "CORRECTED",
+            "spark.sql.parquet.datetimeRebaseModeInRead": "CORRECTED",
+        },
     )
 
 
@@ -75,10 +76,10 @@ def build_product_metrics(spark: SparkSession):
     """
     logger.info("Building product_metrics …")
 
-    products = spark.read.parquet(SILVER_PRODUCTS_PATH)
+    products = read_silver(spark, SILVER_PRODUCTS_PATH)
 
     # Reading the parent SILVER_CARTS_PATH directly has no Parquet files — must use sub-path.
-    cart_items = spark.read.parquet(os.path.join(SILVER_CARTS_PATH, "cart_items"))
+    cart_items = read_silver(spark, os.path.join(SILVER_CARTS_PATH, "cart_items"))
 
     cart_agg = (
         cart_items
@@ -146,8 +147,8 @@ def build_user_metrics(spark: SparkSession):
     """
     logger.info("Building user_metrics …")
 
-    users = spark.read.parquet(SILVER_USERS_PATH)
-    cart_summary = spark.read.parquet(os.path.join(SILVER_CARTS_PATH, "cart_summary"))
+    users = read_silver(spark, SILVER_USERS_PATH)
+    cart_summary = read_silver(spark, os.path.join(SILVER_CARTS_PATH, "cart_summary"))
 
     # cart_summary has: cart_id, user_id, total_quantity, discounted_total
     user_agg = (

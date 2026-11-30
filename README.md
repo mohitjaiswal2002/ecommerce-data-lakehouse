@@ -12,10 +12,10 @@ The pipeline ingests e-commerce data from a public REST API, stores raw snapshot
                        ▼
                 Bronze Layer
           (Raw JSON API Snapshots)
-                       │   flatten, dedupe to latest snapshot, cast, validate
+                       │   new snapshots only: flatten, dedupe, cast, validate, MERGE
                        ▼
                 Silver Layer
-      (Cleaned, Standardized Parquet)
+     (Cleaned, Standardized Delta Tables)
                        │   joins, aggregations, window functions
                        ▼
                  Gold Layer
@@ -28,10 +28,12 @@ The pipeline ingests e-commerce data from a public REST API, stores raw snapshot
 
 - Python
 - PySpark (DataFrame API, Window functions)
+- Delta Lake (MERGE, VACUUM)
 - Parquet
 - Apache Airflow
 - Docker / Docker Compose
 - Requests
+- Streamlit
 - PyTest
 - Git
 
@@ -51,14 +53,17 @@ Endpoints:
 - Paginated API ingestion with retry and exponential backoff
 - Raw data preservation with timestamped Bronze snapshots
 - Snapshot-aware deduplication (latest version of each record wins)
+- Incremental Silver loads: only new Bronze snapshots are read and MERGEd into Delta tables
+- Bronze retention policy that only removes snapshots already merged into Silver
 - Schema enforcement, null handling and data quality rules in Silver
-- Category-based Parquet partitioning
+- Category-based partitioning
 - Customer spend analytics and value segmentation
 - Product inventory and cart analytics
 - Airflow DAG with layer-aware task dependencies
 - Dockerized Airflow runtime with Java and Spark
 - Centralized configuration and logging
 - Unit tests for API ingestion and PySpark transformation logic
+- Streamlit dashboard of the Gold layer KPIs
 
 ---
 
@@ -103,6 +108,9 @@ ecommerce_data_lakehouse/
 │       ├── top_users/
 │       └── user_segments/
 │
+├── dashboard/
+│   └── app.py                 (Streamlit KPI dashboard)
+│
 ├── ingestion/
 │   ├── ingest_products.py
 │   ├── ingest_users.py
@@ -116,21 +124,28 @@ ecommerce_data_lakehouse/
 │   ├── gold_users.py
 │   └── gold_carts.py
 │
+├── maintenance/
+│   └── bronze_retention.py
+│
 ├── utils/
 │   ├── api_utils.py
 │   ├── config.py
+│   ├── incremental.py
 │   ├── logger.py
+│   ├── spark_session.py
 │   └── transforms.py
 │
 ├── tests/
 │   ├── conftest.py
 │   ├── test_api_utils.py
+│   ├── test_incremental.py
 │   └── test_transforms.py
 │
 ├── docker-compose.yml
 ├── pytest.ini
 ├── requirements.txt
 ├── requirements-dev.txt
+├── requirements-dashboard.txt
 └── README.md
 ```
 
@@ -169,12 +184,32 @@ data/bronze/carts/carts_YYYYMMDD_HHMMSS.json
 
 # Silver Layer
 
-The Silver layer transforms raw JSON into structured, analytics-ready Parquet datasets.
+The Silver layer transforms raw JSON into structured, analytics-ready Delta Lake tables, loaded incrementally.
+
+### Incremental Processing with Delta Lake
+
+Each Silver job only reads the Bronze snapshots it has not merged yet:
+
+1. List the snapshot files in the entity's Bronze folder.
+2. Skip the files already recorded in the processed-files log (`data/_state/processed_files`, a Delta table keyed by entity and file name).
+3. Read only the new files and keep the newest version of each record.
+4. `MERGE` the result into the Silver Delta table on its business key (`product_id`, `user_id`, `cart_id`). A row is only updated when the incoming snapshot is at least as new as the stored one, so a late-arriving older file can never overwrite newer data.
+5. Record the new files in the processed-files log.
+
+The log is written after the `MERGE` commits, so a failed run is simply re-run: the same files are merged again and produce the same rows. Cart items are replaced per cart in a single atomic `MERGE`, because a cart can drop products or list the same product twice. If a Silver table is missing, the job ignores the log and rebuilds the table from every Bronze snapshot on disk.
+
+Silver tables carry two bookkeeping columns, `_source_file` and `_snapshot_ts`. Gold jobs read Silver through `utils/spark_session.read_silver()`, which drops them, so Gold output is unchanged. Gold tables stay as full-recompute Parquet because they are small aggregates.
+
+On the first run after upgrading, old Parquet Silver folders are moved to `data/silver/_legacy_parquet/` (not deleted) and the Delta tables are built from all Bronze snapshots.
+
+### Bronze Retention
+
+`maintenance/bronze_retention.py` runs at the end of the DAG. It deletes a Bronze snapshot only when it has already been merged into Silver, is older than `BRONZE_RETENTION_DAYS` (30), and is not one of the newest `BRONZE_MIN_SNAPSHOTS_TO_KEEP` (3) for that entity. It also runs Delta `VACUUM` on the Silver tables (`SILVER_VACUUM_RETAIN_HOURS`, 168). While `BRONZE_RETENTION_DRY_RUN` is `True` in `utils/config.py` it only logs what it would delete; `--apply` overrides that for a single run.
 
 ### Common Transformations
 
 - JSON flattening
-- Deduplication that keeps the most recent snapshot of each record (window function over the source file)
+- Deduplication that keeps the most recent snapshot of each record (window function over the snapshot timestamp)
 - Schema standardization and type casting
 - Null handling
 - Data quality rules (invalid prices, stock, ratings, ages, cart totals)
@@ -299,7 +334,12 @@ python transformations\silver_carts.py
 python transformations\gold_products.py
 python transformations\gold_carts.py
 python transformations\gold_users.py
+
+# Step 4: Bronze retention and Silver VACUUM (dry run unless --apply)
+python maintenance\bronze_retention.py
 ```
+
+The first Spark run downloads the Delta Lake jars from Maven (cached in `~/.ivy2` afterwards). The Docker image pre-fetches them at build time.
 
 ## Option B: Run With Airflow (Docker)
 
@@ -316,6 +356,8 @@ ingest_products → silver_products → gold_products
 ingest_users    → silver_users  ─┬→ gold_users
 ingest_carts    → silver_carts  ─┤
                 silver_products ─┴→ gold_carts
+
+all gold tasks → bronze_retention
 ```
 
 ## Run Tests
@@ -326,6 +368,27 @@ python -m pytest
 
 - `tests/test_api_utils.py`: pagination, retry on 5xx, no retry on 4xx, retry exhaustion, Bronze snapshot format (network calls are mocked)
 - `tests/test_transforms.py`: latest-snapshot deduplication, discounted price and stock status rules, age group boundaries (runs a local SparkSession; requires Java)
+- `tests/test_incremental.py`: snapshot file selection, Bronze retention rules, Delta `MERGE` upserts (newer snapshot wins, late older snapshot ignored, idempotent re-runs), per-cart item replacement, processed-files log
+
+---
+
+# Dashboard
+
+`dashboard/app.py` is a Streamlit app that reads the Gold Parquet tables (paths from `utils/config.py`) and shows the main business KPIs:
+
+- Headline metrics: cart value after discount and at list price, average and median cart value, units in carts, inventory value, low-stock count and average rating
+- Cart value by category and the brands holding the most inventory value
+- Customer value segments and spend by age group and gender
+- Most-carted products and low-stock alerts
+
+Run the pipeline first so the Gold tables exist, then from the project root:
+
+```powershell
+pip install -r requirements-dashboard.txt
+streamlit run dashboard\app.py
+```
+
+The dashboard opens at http://localhost:8501.
 
 ---
 
@@ -381,8 +444,6 @@ Logging captures:
 
 # Future Enhancements
 
-- Delta Lake integration
-- Incremental data processing
 - CI/CD pipeline
 - Power BI dashboard development
 - Data quality monitoring framework

@@ -1,41 +1,75 @@
 import os
 import sys
 
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, IntegerType, StringType
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from utils.config import BRONZE_CARTS_PATH, SILVER_CARTS_PATH
+from utils.incremental import (
+    drop_stale_rows,
+    is_delta,
+    list_bronze_snapshots,
+    move_legacy_parquet,
+    read_bronze_files,
+    read_processed_files,
+    record_processed_files,
+    replace_children,
+    select_unprocessed,
+    upsert,
+)
 from utils.logger import get_logger
+from utils.spark_session import get_spark
 from utils.transforms import keep_latest_snapshot
 
 
 logger = get_logger(__name__)
 
+ENTITY = "carts"
+CART_SUMMARY_PATH = os.path.join(SILVER_CARTS_PATH, "cart_summary")
+CART_ITEMS_PATH = os.path.join(SILVER_CARTS_PATH, "cart_items")
+
 
 def transform_carts():
     logger.info("=== Silver Carts Pipeline - START ===")
 
-    spark = SparkSession.builder.appName("CartsBronzeToSilver").getOrCreate()
+    spark = get_spark("CartsBronzeToSilver")
 
     # ---------------------------------------------------------------------------
-    # 1. Read Bronze JSON Data
+    # 1. Read only the Bronze snapshots not merged yet
     # ---------------------------------------------------------------------------
-    logger.info(f"Reading Bronze JSON data from: {BRONZE_CARTS_PATH}")
-    raw_df = spark.read.options(multiline="true").json(
-        os.path.join(BRONZE_CARTS_PATH, "*.json")
+    for path in [CART_SUMMARY_PATH, CART_ITEMS_PATH]:
+        move_legacy_parquet(spark, path, logger)
+
+    all_files = list_bronze_snapshots(BRONZE_CARTS_PATH)
+    # If the Silver table is missing, rebuild it from every Bronze snapshot
+    # still on disk instead of trusting the processed-files log.
+    silver_exists = all(is_delta(spark, path) for path in [CART_SUMMARY_PATH, CART_ITEMS_PATH])
+    processed = read_processed_files(spark, ENTITY) if silver_exists else set()
+    new_files = select_unprocessed(all_files, processed)
+    logger.info(
+        f"Bronze snapshots: {len(all_files)} on disk, {len(processed)} already processed, "
+        f"{len(new_files)} new"
     )
+    if not new_files:
+        logger.info("No new Bronze snapshots - Silver is already up to date")
+        spark.stop()
+        return
+
+    logger.info(f"Reading new Bronze files from {BRONZE_CARTS_PATH}: {new_files}")
+    raw_df = read_bronze_files(spark, BRONZE_CARTS_PATH, new_files)
 
     # ---------------------------------------------------------------------------
     # 2. Flatten Cart Header Records
     # ---------------------------------------------------------------------------
     carts_df = raw_df.select(
-        F.col("_metadata.file_path").alias("source_file"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
         F.explode("carts").alias("cart"),
     ).select(
-        F.col("source_file"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
         F.col("cart.id").alias("id"),
         F.col("cart.userId").alias("userId"),
         F.col("cart.totalProducts").alias("totalProducts"),
@@ -52,9 +86,16 @@ def transform_carts():
     # ---------------------------------------------------------------------------
     before = carts_df.count()
     # Bronze keeps every snapshot; keep only the most recent version of each cart.
-    carts_df = keep_latest_snapshot(carts_df)
+    carts_df = keep_latest_snapshot(carts_df, order_col="_snapshot_ts", drop_order_col=False)
     after = carts_df.count()
     logger.info(f"Deduplication: {before - after} older/duplicate cart versions removed")
+
+    # Skip carts that Silver already holds a newer version of, so summary and
+    # items always come from the same snapshot.
+    carts_df = drop_stale_rows(
+        spark, carts_df.withColumnRenamed("id", "cart_id"), CART_SUMMARY_PATH, "cart_id"
+    ).withColumnRenamed("cart_id", "id")
+    batch_cart_ids = [r["id"] for r in carts_df.select("id").distinct().collect()]
 
     # ---------------------------------------------------------------------------
     # 4. Build Cart Summary Table
@@ -67,6 +108,8 @@ def transform_carts():
         F.col("total").cast(DoubleType()).alias("total_amount"),
         F.col("discountedTotal").cast(DoubleType()).alias("discounted_total"),
         F.current_date().alias("ingestion_date"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
     )
 
     # ---------------------------------------------------------------------------
@@ -75,6 +118,8 @@ def transform_carts():
     cart_items_df = carts_df.select(
         F.col("id").alias("cart_id"),
         F.col("userId").alias("user_id"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
         F.explode("products").alias("product"),
     ).select(
         F.col("cart_id").cast(IntegerType()).alias("cart_id"),
@@ -87,6 +132,8 @@ def transform_carts():
         F.col("product.discountPercentage").cast(DoubleType()).alias("discount_percentage"),
         F.col("product.discountedTotal").cast(DoubleType()).alias("discounted_line_total"),
         F.current_date().alias("ingestion_date"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
     )
 
     # ---------------------------------------------------------------------------
@@ -186,16 +233,15 @@ def transform_carts():
     logger.info(f"Final Silver cart items row count: {cart_items_df.count()}")
 
     # ---------------------------------------------------------------------------
-    # 10. Write Silver Carts
+    # 10. Merge into the Silver Carts Delta tables
     # ---------------------------------------------------------------------------
-    cart_summary_path = os.path.join(SILVER_CARTS_PATH, "cart_summary")
-    cart_items_path = os.path.join(SILVER_CARTS_PATH, "cart_items")
+    logger.info(f"Merging cart summary into Silver Delta table: {CART_SUMMARY_PATH}")
+    upsert(spark, cart_summary_df, CART_SUMMARY_PATH, "cart_id")
 
-    logger.info(f"Writing Silver cart summary to: {cart_summary_path}")
-    cart_summary_df.write.mode("overwrite").parquet(cart_summary_path)
+    logger.info(f"Replacing items of {len(batch_cart_ids)} carts in: {CART_ITEMS_PATH}")
+    replace_children(spark, cart_items_df, CART_ITEMS_PATH, "cart_id", batch_cart_ids)
 
-    logger.info(f"Writing Silver cart items to: {cart_items_path}")
-    cart_items_df.write.mode("overwrite").parquet(cart_items_path)
+    record_processed_files(spark, ENTITY, new_files)
 
     logger.info("=== Carts Silver Pipeline - COMPLETE ===")
     spark.stop()

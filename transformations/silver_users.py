@@ -1,41 +1,72 @@
 import os
 import sys
 
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import IntegerType, StringType
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from utils.config import BRONZE_USERS_PATH, SILVER_USERS_PATH
+from utils.incremental import (
+    drop_stale_rows,
+    is_delta,
+    list_bronze_snapshots,
+    move_legacy_parquet,
+    read_bronze_files,
+    read_processed_files,
+    record_processed_files,
+    select_unprocessed,
+    upsert,
+)
 from utils.logger import get_logger
+from utils.spark_session import get_spark
 from utils.transforms import add_user_derived_columns, keep_latest_snapshot
 
 
 logger = get_logger(__name__)
 
+ENTITY = "users"
+
 
 def transform_users():
     logger.info("=== Silver Users Pipeline - START ===")
 
-    spark = SparkSession.builder.appName("UsersBronzeToSilver").getOrCreate()
+    spark = get_spark("UsersBronzeToSilver")
 
     # ---------------------------------------------------------------------------
-    # 1. Read Bronze JSON Data
+    # 1. Read only the Bronze snapshots not merged yet
     # ---------------------------------------------------------------------------
-    logger.info(f"Reading Bronze JSON data from: {BRONZE_USERS_PATH}")
-    raw_df = spark.read.options(multiline="true").json(
-        os.path.join(BRONZE_USERS_PATH, "*.json")
+    for path in [SILVER_USERS_PATH]:
+        move_legacy_parquet(spark, path, logger)
+
+    all_files = list_bronze_snapshots(BRONZE_USERS_PATH)
+    # If the Silver table is missing, rebuild it from every Bronze snapshot
+    # still on disk instead of trusting the processed-files log.
+    silver_exists = all(is_delta(spark, path) for path in [SILVER_USERS_PATH])
+    processed = read_processed_files(spark, ENTITY) if silver_exists else set()
+    new_files = select_unprocessed(all_files, processed)
+    logger.info(
+        f"Bronze snapshots: {len(all_files)} on disk, {len(processed)} already processed, "
+        f"{len(new_files)} new"
     )
+    if not new_files:
+        logger.info("No new Bronze snapshots - Silver is already up to date")
+        spark.stop()
+        return
+
+    logger.info(f"Reading new Bronze files from {BRONZE_USERS_PATH}: {new_files}")
+    raw_df = read_bronze_files(spark, BRONZE_USERS_PATH, new_files)
 
     # ---------------------------------------------------------------------------
     # 2. Flatten User Records
     # ---------------------------------------------------------------------------
     df = raw_df.select(
-        F.col("_metadata.file_path").alias("source_file"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
         F.explode("users").alias("user"),
     ).select(
-        F.col("source_file"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
         F.col("user.id").alias("id"),
         F.col("user.firstName").alias("firstName"),
         F.col("user.lastName").alias("lastName"),
@@ -61,7 +92,7 @@ def transform_users():
     # ---------------------------------------------------------------------------
     before = df.count()
     # Bronze keeps every snapshot; keep only the most recent version of each user.
-    df = keep_latest_snapshot(df)
+    df = keep_latest_snapshot(df, order_col="_snapshot_ts", drop_order_col=False)
     after = df.count()
     logger.info(f"Deduplication: {before - after} older/duplicate user versions removed")
 
@@ -86,6 +117,8 @@ def transform_users():
         F.col("companyTitle").cast(StringType()).alias("company_title"),
         F.col("role").cast(StringType()).alias("role"),
         F.current_date().alias("ingestion_date"),
+        F.col("_source_file"),
+        F.col("_snapshot_ts"),
     )
 
     # ---------------------------------------------------------------------------
@@ -139,10 +172,12 @@ def transform_users():
     logger.info(f"Final Silver users row count: {df.count()}")
 
     # ---------------------------------------------------------------------------
-    # 9. Write Silver Users
+    # 9. Merge into the Silver Users Delta table
     # ---------------------------------------------------------------------------
-    logger.info(f"Writing Silver users Parquet data to: {SILVER_USERS_PATH}")
-    df.write.mode("overwrite").parquet(SILVER_USERS_PATH)
+    df = drop_stale_rows(spark, df, SILVER_USERS_PATH, "user_id")
+    logger.info(f"Merging {df.count()} user rows into Silver Delta table: {SILVER_USERS_PATH}")
+    upsert(spark, df, SILVER_USERS_PATH, "user_id")
+    record_processed_files(spark, ENTITY, new_files)
 
     logger.info("=== Silver Users Pipeline - COMPLETE ===")
     spark.stop()
