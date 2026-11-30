@@ -32,7 +32,7 @@ def get_logger(name):
         )
 
 
-        file_handler = logging.FileHandler(LOG_PATH)
+        file_handler = logging.FileHandler(LOG_PATH, encoding="utf-8")
 
         file_handler.setFormatter(formatter)
 
